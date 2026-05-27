@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useRef } from "react";
+import React, { useState, useRef, useEffect } from "react";
 
 interface SentLog {
   id: string;
@@ -9,6 +9,15 @@ interface SentLog {
   timestamp: string;
   status: "success" | "error";
   errorDetails?: string;
+}
+
+interface ScheduledTask {
+  id: string;
+  to: string;
+  subject: string;
+  scheduledAt: string;
+  hasAttachment: boolean;
+  attachmentName: string | null;
 }
 
 const DEFAULT_TEMPLATE = `Dear Sir/Madam,
@@ -48,18 +57,55 @@ Uttam Innovative Solutions (P) Ltd.
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+const getNextHourDateTimeLocal = () => {
+  const d = new Date();
+  d.setHours(d.getHours() + 1);
+  d.setMinutes(0);
+  d.setSeconds(0);
+  d.setMilliseconds(0);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
 export default function Home() {
   const [emails, setEmails] = useState<string[]>([]);
   const [to, setTo] = useState("");
   const [subject, setSubject] = useState("Greetings from Uttam Innovative Solutions");
   const [message, setMessage] = useState(DEFAULT_TEMPLATE);
   const [file, setFile] = useState<File | null>(null);
-  
+
+  // Scheduling States
+  const [isScheduled, setIsScheduled] = useState(false);
+  const [scheduledDate, setScheduledDate] = useState(getNextHourDateTimeLocal());
+  const [scheduledQueue, setScheduledQueue] = useState<ScheduledTask[]>([]);
+
+  // App Control States
   const [loading, setLoading] = useState(false);
   const [status, setStatus] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [sentLogs, setSentLogs] = useState<SentLog[]>([]);
-  
+  const [activeTab, setActiveTab] = useState<"logs" | "queue">("logs");
+
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Fetch the scheduled queue from backend
+  const fetchQueue = async () => {
+    try {
+      const res = await fetch("/api/schedule");
+      if (res.ok) {
+        const data = await res.json();
+        setScheduledQueue(data.queue || []);
+      }
+    } catch (err) {
+      console.error("Error fetching scheduled queue:", err);
+    }
+  };
+
+  useEffect(() => {
+    fetchQueue();
+    // Poll scheduled queue every 20 seconds to keep it fresh
+    const timer = setInterval(fetchQueue, 20000);
+    return () => clearInterval(timer);
+  }, []);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
@@ -74,7 +120,6 @@ export default function Home() {
   };
 
   const addEmails = (input: string) => {
-    // Split by comma, semicolon, space, or newline
     const candidates = input.split(/[\s,;]+/);
     const validEmailsToAdd: string[] = [];
     const invalidEmails: string[] = [];
@@ -134,10 +179,28 @@ export default function Home() {
     setEmails((prev) => prev.filter((e) => e !== emailToRemove));
   };
 
+  const handleCancelSchedule = async (id: string) => {
+    if (!confirm("Are you sure you want to cancel this scheduled email?")) return;
+    try {
+      const res = await fetch(`/api/schedule?id=${id}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        setScheduledQueue((prev) => prev.filter((item) => item.id !== id));
+        setStatus({ type: "success", text: "Scheduled email canceled successfully." });
+      } else {
+        const data = await res.json();
+        throw new Error(data.error || "Failed to cancel.");
+      }
+    } catch (err: any) {
+      setStatus({ type: "error", text: err.message || "Could not cancel scheduled task." });
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    
-    // Prepare list of emails to send to
+
+    // Collect recipients
     let listToSend = [...emails];
     const trimmedInput = to.trim();
     if (trimmedInput) {
@@ -148,7 +211,7 @@ export default function Home() {
       } else {
         setStatus({
           type: "error",
-          text: `The recipient "${trimmedInput}" is not a valid email format. Add it or correct it before sending.`,
+          text: `The recipient "${trimmedInput}" is not a valid email format. Add it or correct it first.`,
         });
         return;
       }
@@ -159,20 +222,31 @@ export default function Home() {
       return;
     }
 
+    if (isScheduled) {
+      const scheduleTime = new Date(scheduledDate);
+      if (scheduleTime <= new Date()) {
+        setStatus({ type: "error", text: "Scheduled time must be in the future." });
+        return;
+      }
+    }
+
     setLoading(true);
     setStatus(null);
-    
+
     let successCountBatch = 0;
     let failCountBatch = 0;
     const failedEmails: string[] = [];
 
+    const targetUrl = isScheduled ? "/api/schedule" : "/api/send";
+
     for (let i = 0; i < listToSend.length; i++) {
       const currentEmail = listToSend[i];
-      
-      // Update status for the batch progress
+
       setStatus({
         type: "success",
-        text: `Sending email to ${currentEmail} (${i + 1} of ${listToSend.length})...`,
+        text: isScheduled
+          ? `Scheduling email for ${currentEmail} (${i + 1} of ${listToSend.length})...`
+          : `Sending email to ${currentEmail} (${i + 1} of ${listToSend.length})...`,
       });
 
       try {
@@ -184,8 +258,11 @@ export default function Home() {
         if (file) {
           formData.append("attachment", file);
         }
+        if (isScheduled) {
+          formData.append("scheduledAt", new Date(scheduledDate).toISOString());
+        }
 
-        const res = await fetch("/api/send", {
+        const res = await fetch(targetUrl, {
           method: "POST",
           body: formData,
         });
@@ -194,52 +271,78 @@ export default function Home() {
 
         if (res.ok) {
           successCountBatch++;
-          const newLog: SentLog = {
-            id: data.messageId || Math.random().toString(),
-            to: currentEmail,
-            subject: subject.trim(),
-            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-            status: "success",
-          };
-          setSentLogs((prev) => [newLog, ...prev]);
+
+          if (!isScheduled) {
+            // For direct emails, log delivery status in session logs
+            const newLog: SentLog = {
+              id: data.messageId || Math.random().toString(),
+              to: currentEmail,
+              subject: subject.trim(),
+              timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+              status: "success",
+            };
+            setSentLogs((prev) => [newLog, ...prev]);
+          }
         } else {
-          throw new Error(data.error || "Failed to send.");
+          throw new Error(data.error || "Failed.");
         }
       } catch (err: any) {
         console.error(err);
         failCountBatch++;
         failedEmails.push(currentEmail);
-        const newLog: SentLog = {
-          id: Math.random().toString(),
-          to: currentEmail,
-          subject: subject.trim(),
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-          status: "error",
-          errorDetails: err.message || "Error during dispatch.",
-        };
-        setSentLogs((prev) => [newLog, ...prev]);
+
+        if (!isScheduled) {
+          const newLog: SentLog = {
+            id: Math.random().toString(),
+            to: currentEmail,
+            subject: subject.trim(),
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+            status: "error",
+            errorDetails: err.message || "Error during dispatch.",
+          };
+          setSentLogs((prev) => [newLog, ...prev]);
+        }
       }
     }
 
-    // Configure final status message
-    if (failCountBatch === 0) {
-      setStatus({
-        type: "success",
-        text: `All ${successCountBatch} emails sent successfully!`,
-      });
-      setEmails([]);
-      setTo("");
-      setFile(null);
-      if (fileInputRef.current) fileInputRef.current.value = "";
+    if (isScheduled) {
+      if (failCountBatch === 0) {
+        setStatus({
+          type: "success",
+          text: `Successfully scheduled ${successCountBatch} email(s) for ${new Date(scheduledDate).toLocaleString()}!`,
+        });
+        setEmails([]);
+        setTo("");
+        setFile(null);
+        if (fileInputRef.current) fileInputRef.current.value = "";
+        setActiveTab("queue");
+        fetchQueue();
+      } else {
+        setStatus({
+          type: "error",
+          text: `Scheduled ${successCountBatch} successfully, but failed to schedule for ${failCountBatch} address(es).`,
+        });
+        setEmails(failedEmails);
+      }
     } else {
-      setStatus({
-        type: "error",
-        text: `Sent ${successCountBatch} successfully, but failed to send to ${failCountBatch} address(es).`,
-      });
-      // Keep only failed emails in the queue for convenient retries
-      setEmails(failedEmails);
-      setTo("");
+      if (failCountBatch === 0) {
+        setStatus({
+          type: "success",
+          text: `All ${successCountBatch} emails sent successfully!`,
+        });
+        setEmails([]);
+        setTo("");
+        setFile(null);
+        if (fileInputRef.current) fileInputRef.current.value = "";
+      } else {
+        setStatus({
+          type: "error",
+          text: `Sent ${successCountBatch} successfully, but failed to send to ${failCountBatch} address(es).`,
+        });
+        setEmails(failedEmails);
+      }
     }
+
     setLoading(false);
   };
 
@@ -270,7 +373,7 @@ export default function Home() {
 
       {/* Main Panel */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 grid grid-cols-1 lg:grid-cols-3 gap-8">
-        
+
         {/* Left Column: Form (2/3 width on desktop) */}
         <section className="lg:col-span-2 space-y-6">
           <div className="bg-slate-900/40 border border-slate-800 rounded-2xl p-6 backdrop-blur-sm shadow-xl relative overflow-hidden">
@@ -301,7 +404,7 @@ export default function Home() {
                     Press enter, comma, or paste multiple
                   </span>
                 </div>
-                
+
                 {/* Custom multi-email input container */}
                 <div className="space-y-3">
                   <div className="relative flex items-center">
@@ -394,12 +497,11 @@ export default function Home() {
                 <label className="block text-sm font-semibold text-slate-300">
                   Attachment (Optional, e.g. Company Presentation PDF)
                 </label>
-                <div 
-                  className={`border-2 border-dashed rounded-xl p-4 transition-all flex flex-col items-center justify-center cursor-pointer ${
-                    file 
-                      ? "border-cyan-500/50 bg-cyan-950/10" 
-                      : "border-slate-800 hover:border-slate-700 bg-slate-950/40"
-                  }`}
+                <div
+                  className={`border-2 border-dashed rounded-xl p-4 transition-all flex flex-col items-center justify-center cursor-pointer ${file
+                    ? "border-cyan-500/50 bg-cyan-950/10"
+                    : "border-slate-800 hover:border-slate-700 bg-slate-950/40"
+                    }`}
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <input
@@ -435,14 +537,49 @@ export default function Home() {
                 </div>
               </div>
 
+              {/* Scheduling Panel Toggles */}
+              <div className="border border-slate-800 rounded-xl p-4 bg-slate-950/30 space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h4 className="text-sm font-semibold text-slate-200">Schedule Email Sending</h4>
+                    <p className="text-xs text-slate-500">Hold delivery until a specific date and time</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsScheduled(!isScheduled)}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${isScheduled ? "bg-cyan-500" : "bg-slate-800"
+                      }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${isScheduled ? "translate-x-5" : "translate-x-0"
+                        }`}
+                    />
+                  </button>
+                </div>
+
+                {isScheduled && (
+                  <div className="space-y-2 pt-2 border-t border-slate-800/80 animate-fade-in">
+                    <label htmlFor="scheduledAt" className="block text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                      Send Date & Time
+                    </label>
+                    <input
+                      type="datetime-local"
+                      id="scheduledAt"
+                      value={scheduledDate}
+                      onChange={(e) => setScheduledDate(e.target.value)}
+                      className="bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-slate-200 focus:outline-none focus:ring-2 focus:ring-cyan-500/50 focus:border-cyan-500 transition-all text-sm w-full"
+                    />
+                  </div>
+                )}
+              </div>
+
               {/* Status Alert Banner */}
               {status && (
                 <div
-                  className={`p-4 rounded-xl border flex items-start gap-3 transition-all ${
-                    status.type === "success"
-                      ? "bg-emerald-950/20 border-emerald-500/30 text-emerald-300 animate-fade-in"
-                      : "bg-rose-950/20 border-rose-500/30 text-rose-300 animate-fade-in"
-                  }`}
+                  className={`p-4 rounded-xl border flex items-start gap-3 transition-all ${status.type === "success"
+                    ? "bg-emerald-950/20 border-emerald-500/30 text-emerald-300 animate-fade-in"
+                    : "bg-rose-950/20 border-rose-500/30 text-rose-300 animate-fade-in"
+                    }`}
                 >
                   <span className="font-bold shrink-0">
                     {status.type === "success" ? "✓" : "⚠"}
@@ -455,11 +592,10 @@ export default function Home() {
               <button
                 type="submit"
                 disabled={loading}
-                className={`w-full py-4 rounded-xl font-semibold text-white tracking-wide transition-all shadow-lg flex items-center justify-center gap-2 ${
-                  loading
-                    ? "bg-slate-800 cursor-not-allowed border border-slate-700"
-                    : "bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 active:scale-[0.99] shadow-cyan-500/10 cursor-pointer"
-                }`}
+                className={`w-full py-4 rounded-xl font-semibold text-white tracking-wide transition-all shadow-lg flex items-center justify-center gap-2 ${loading
+                  ? "bg-slate-800 cursor-not-allowed border border-slate-700"
+                  : "bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 active:scale-[0.99] shadow-cyan-500/10 cursor-pointer"
+                  }`}
               >
                 {loading ? (
                   <>
@@ -467,7 +603,7 @@ export default function Home() {
                       <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                       <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
                     </svg>
-                    <span>Sending Pitch Emails...</span>
+                    <span>{isScheduled ? "Scheduling Pitch..." : "Sending Pitch..."}</span>
                   </>
                 ) : (
                   <>
@@ -475,9 +611,11 @@ export default function Home() {
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
                     </svg>
                     <span>
-                      {emails.length > 0 
-                        ? `Send to ${emails.length} Recipient${emails.length > 1 ? "s" : ""}` 
-                        : "Send Pitch Email"}
+                      {isScheduled
+                        ? `Schedule ${emails.length > 0 ? emails.length : 1} Email${(emails.length > 1 || emails.length === 0) ? "s" : ""}`
+                        : emails.length > 0
+                          ? `Send to ${emails.length} Recipient${emails.length > 1 ? "s" : ""}`
+                          : "Send Pitch Email"}
                     </span>
                   </>
                 )}
@@ -486,7 +624,7 @@ export default function Home() {
           </div>
         </section>
 
-        {/* Right Column: Statistics & Live Logs (1/3 width on desktop) */}
+        {/* Right Column: Statistics & Logs/Queue Tabs (1/3 width on desktop) */}
         <section className="space-y-6">
           {/* Stats Widget */}
           <div className="bg-slate-900/40 border border-slate-800 rounded-2xl p-6 backdrop-blur-sm shadow-xl">
@@ -503,55 +641,131 @@ export default function Home() {
             </div>
           </div>
 
-          {/* Activity Log Widget */}
+          {/* Activity Logs & Queue Tabs */}
           <div className="bg-slate-900/40 border border-slate-800 rounded-2xl p-6 backdrop-blur-sm shadow-xl flex flex-col h-[525px]">
-            <h3 className="text-sm font-semibold text-slate-400 uppercase tracking-wider mb-4">Live Delivery Log</h3>
-            
+            {/* Tabs Selector Header */}
+            <div className="flex border-b border-slate-800 mb-4 pb-2">
+              <button
+                type="button"
+                onClick={() => setActiveTab("logs")}
+                className={`flex-1 text-xs font-semibold uppercase tracking-wider pb-2 border-b-2 text-center transition-all ${activeTab === "logs"
+                  ? "border-cyan-500 text-white font-bold"
+                  : "border-transparent text-slate-500 hover:text-slate-300"
+                  }`}
+              >
+                Delivery Log
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("queue")}
+                className={`flex-1 text-xs font-semibold uppercase tracking-wider pb-2 border-b-2 text-center transition-all relative ${activeTab === "queue"
+                  ? "border-cyan-500 text-white font-bold"
+                  : "border-transparent text-slate-500 hover:text-slate-300"
+                  }`}
+              >
+                Scheduled Queue
+                {scheduledQueue.length > 0 && (
+                  <span className="absolute top-0 right-3 bg-cyan-500 text-slate-950 font-bold text-[9px] w-4.5 h-4.5 flex items-center justify-center rounded-full">
+                    {scheduledQueue.length}
+                  </span>
+                )}
+              </button>
+            </div>
+
             <div className="flex-1 overflow-y-auto space-y-3 pr-1 scrollbar-thin scrollbar-thumb-slate-800 scrollbar-track-transparent">
-              {sentLogs.length === 0 ? (
-                <div className="h-full flex flex-col items-center justify-center text-center text-slate-500 p-4">
-                  <svg className="w-10 h-10 mb-2 stroke-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-                  </svg>
-                  <p className="text-xs font-medium">No activity log yet</p>
-                  <p className="text-[10px] text-slate-600 mt-1">Sent emails will appear here in real-time</p>
-                </div>
-              ) : (
-                sentLogs.map((log) => (
-                  <div
-                    key={log.id}
-                    className={`p-3.5 rounded-xl border transition-all text-xs ${
-                      log.status === "success"
+              {/* RENDERING DELIVERY LOG TAB */}
+              {activeTab === "logs" && (
+                sentLogs.length === 0 ? (
+                  <div className="h-full flex flex-col items-center justify-center text-center text-slate-500 p-4">
+                    <svg className="w-10 h-10 mb-2 stroke-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                    </svg>
+                    <p className="text-xs font-medium">No activity log yet</p>
+                    <p className="text-[10px] text-slate-600 mt-1">Sent emails will appear here in real-time</p>
+                  </div>
+                ) : (
+                  sentLogs.map((log) => (
+                    <div
+                      key={log.id}
+                      className={`p-3.5 rounded-xl border transition-all text-xs ${log.status === "success"
                         ? "bg-slate-950/80 border-slate-800 hover:border-emerald-500/20"
                         : "bg-rose-950/10 border-rose-900/20 hover:border-rose-950"
-                    }`}
-                  >
-                    <div className="flex justify-between items-start gap-2 mb-1.5">
-                      <span className="font-semibold text-slate-200 truncate max-w-[150px]" title={log.to}>
-                        {log.to}
-                      </span>
-                      <span className="text-[10px] text-slate-500 shrink-0">{log.timestamp}</span>
-                    </div>
-                    <p className="text-slate-400 truncate mb-2" title={log.subject}>
-                      {log.subject}
-                    </p>
-                    <div className="flex items-center gap-1.5">
-                      <span
-                        className={`w-2 h-2 rounded-full ${
-                          log.status === "success" ? "bg-emerald-400 shadow-sm shadow-emerald-400/50" : "bg-rose-500 animate-ping"
                         }`}
-                      />
-                      <span className={`text-[10px] font-semibold ${log.status === "success" ? "text-emerald-400" : "text-rose-400"}`}>
-                        {log.status === "success" ? "Delivered" : "Failed"}
-                      </span>
-                    </div>
-                    {log.errorDetails && (
-                      <p className="text-[10px] text-rose-300 mt-2 bg-rose-950/20 p-2 rounded-lg border border-rose-900/30 overflow-x-auto whitespace-pre-wrap">
-                        {log.errorDetails}
+                    >
+                      <div className="flex justify-between items-start gap-2 mb-1.5">
+                        <span className="font-semibold text-slate-200 truncate max-w-[150px]" title={log.to}>
+                          {log.to}
+                        </span>
+                        <span className="text-[10px] text-slate-500 shrink-0">{log.timestamp}</span>
+                      </div>
+                      <p className="text-slate-400 truncate mb-2" title={log.subject}>
+                        {log.subject}
                       </p>
-                    )}
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`w-2 h-2 rounded-full ${log.status === "success" ? "bg-emerald-400 shadow-sm shadow-emerald-400/50" : "bg-rose-500 animate-ping"
+                            }`}
+                        />
+                        <span className={`text-[10px] font-semibold ${log.status === "success" ? "text-emerald-400" : "text-rose-400"}`}>
+                          {log.status === "success" ? "Delivered" : "Failed"}
+                        </span>
+                      </div>
+                      {log.errorDetails && (
+                        <p className="text-[10px] text-rose-300 mt-2 bg-rose-950/20 p-2 rounded-lg border border-rose-900/30 overflow-x-auto whitespace-pre-wrap">
+                          {log.errorDetails}
+                        </p>
+                      )}
+                    </div>
+                  ))
+                )
+              )}
+
+              {/* RENDERING SCHEDULED QUEUE TAB */}
+              {activeTab === "queue" && (
+                scheduledQueue.length === 0 ? (
+                  <div className="h-full flex flex-col items-center justify-center text-center text-slate-500 p-4">
+                    <svg className="w-10 h-10 mb-2 stroke-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                    </svg>
+                    <p className="text-xs font-medium">Queue is empty</p>
+                    <p className="text-[10px] text-slate-600 mt-1">Scheduled emails waiting to be dispatched will appear here</p>
                   </div>
-                ))
+                ) : (
+                  scheduledQueue.map((item) => (
+                    <div
+                      key={item.id}
+                      className="p-3.5 rounded-xl border bg-slate-950/80 border-slate-800 hover:border-cyan-500/20 transition-all text-xs relative group"
+                    >
+                      <div className="flex justify-between items-start gap-2 mb-1.5">
+                        <span className="font-semibold text-slate-200 truncate max-w-[155px]" title={item.to}>
+                          {item.to}
+                        </span>
+                        <span className="text-[9px] font-semibold text-cyan-400 bg-cyan-950/40 border border-cyan-800/30 rounded px-1.5 py-0.5 shrink-0">
+                          Scheduled
+                        </span>
+                      </div>
+                      <p className="text-slate-400 truncate mb-2" title={item.subject}>
+                        {item.subject}
+                      </p>
+
+                      <div className="flex items-center justify-between gap-2 mt-2 pt-2 border-t border-slate-900">
+                        <div className="text-[10px] text-slate-500 flex items-center gap-1">
+                          <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                          </svg>
+                          <span>{new Date(item.scheduledAt).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleCancelSchedule(item.id)}
+                          className="text-[10px] font-semibold text-rose-400 hover:text-rose-300 transition-colors py-1 px-2 rounded hover:bg-rose-500/10 focus:outline-none"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )
               )}
             </div>
           </div>
@@ -561,7 +775,7 @@ export default function Home() {
       {/* Footer */}
       <footer className="mt-auto border-t border-slate-800 bg-slate-950 py-6 text-center text-xs text-slate-500">
         <div className="max-w-7xl mx-auto px-4">
-          <p>© {new Date().getFullYear()} Uttam Innovative Solutions (P) Ltd. All rights reserved.</p>
+          <p>© {new Date().getFullYear()} Uttam Innovative Solutions Pvt. Ltd. | All rights reserved.</p>
         </div>
       </footer>
     </div>
